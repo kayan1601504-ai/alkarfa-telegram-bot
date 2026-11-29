@@ -34,7 +34,8 @@
 
 ## 🆕 الإصدار الجديد
 
-- **🗄 PostgreSQL حقيقية** — البيانات كلها (والصور وجلسة تيليجرام) في قاعدة Railway PostgreSQL بدل SQLite.
+- **🗄 قاعدة SQLite محلية** — البيانات والإعدادات والسجلات والصور محفوظة في ملف
+  `bot_database.db` محليًا، بدون الحاجة إلى PostgreSQL.
 - **🔗 عنوان الملف تحت** — في التسمية الافتراضية، اسم الملف بقى آخر سطر في الرسالة وجواه اللينك المخصص.
 
 - **✨ تحسين جودة الـ PDF (أقل حجم)** — عند إرسال أي PDF يظهر زر «✨ تحسين جودة الـ PDF وأقل حجم».
@@ -70,7 +71,7 @@
 
 1. أنشئ بوتًا عبر [@BotFather](https://t.me/BotFather) واحصل على التوكن.
 2. احصل على `api_id` و `api_hash` من <https://my.telegram.org>.
-3. انسخ الملف `.env.example` إلى `.env` واملأ القيم المطلوبة:
+3. انسخ الملف `env.example` إلى `.env` واملأ القيم المطلوبة:
    - `API_ID`, `API_HASH`, `BOT_TOKEN` فقط
    - باقي الإعدادات داخلية ولها قيم افتراضية، ولا تحتاج إضافتها إلى `.env`
 4. ثبّت المتطلبات:
@@ -95,7 +96,7 @@
 bot_project/
 ├── config.py               # الإعدادات (تُقرأ من متغيرات البيئة)
 ├── database/
-│   └── db.py                # عمليات قاعدة البيانات غير المتزامنة (PostgreSQL / asyncpg)
+│   └── db.py                # عمليات قاعدة البيانات غير المتزامنة (SQLite)
 ├── handlers/
 │   ├── start.py              # /start + القائمة الرئيسية + المساعدة
 │   ├── thumbnail.py           # إدارة الصورة المصغرة بالأزرار
@@ -142,33 +143,27 @@ bot_project/
 - حالة "الانتظار" لكل مستخدم محفوظة في الذاكرة (dict) — مناسبة لعملية واحدة
   (single process). عند التشغيل على عدة عمليات/خوادم، استبدلها بـ Redis
   حتى لا تُفقد الحالة عند وصول رسائل المستخدم إلى خادم مختلف.
-- قاعدة البيانات PostgreSQL عبر `asyncpg` مع connection pool، فتتحمّل ضغطًا عاليًا
-  وعدة عمليات في نفس الوقت.
+- قاعدة البيانات SQLite محلية ومناسبة لتشغيل نسخة واحدة من البوت. لا تشغّل أكثر من
+  نسخة على نفس ملف القاعدة في نفس الوقت.
 
 ## 🌐 النشر (Deployment)
 
-### 🚂 النشر على Railway مع PostgreSQL (الطريقة الموصى بها)
+### 🚂 النشر على Railway باستخدام SQLite المحلية
 
 1. ارفع المشروع على GitHub (أو `railway up`) واعمل New Project ← Deploy from GitHub.
-2. في نفس المشروع اضغط **+ New ← Database ← Add PostgreSQL**.
-3. افتح خدمة البوت ← **Variables** وأضف:
+2. افتح خدمة البوت ← **Variables** وأضف:
    - `API_ID` و `API_HASH` و `BOT_TOKEN` و `OWNER_IDS`
-   - `DATABASE_URL` = `${{Postgres.DATABASE_URL}}`  (اختر المتغير من خدمة Postgres)
-4. اعمل Deploy. البوت بينشئ الجداول لوحده أول تشغيل — مفيش أي خطوة SQL يدوية.
+   - اختياريًا `DATA_DIR=/data` إذا أضفت Volume.
+3. من إعدادات الخدمة أضف **Volume** واربطه بالمسار `/data` حتى لا تضيع قاعدة
+   `bot_database.db` والجلسة والملفات عند كل Deploy.
+4. اعمل Deploy. البوت ينشئ ملف SQLite والجداول تلقائيًا عند أول تشغيل.
 
-**اللي بيتحفظ في PostgreSQL:** كل الإعدادات والمستخدمين والسجلات والقنوات، **وكمان** الصور
-(المصغرة، صورة أول صفحة، لوجو العلامة المائية) وملف جلسة تيليجرام — بيترجعوا تلقائيًا بعد أي
-Deploy. يعني **مش محتاج Volume**.
-
-**لو عندك بيانات قديمة (`bot_database.db`)** انقلها مرة واحدة:
-```bash
-pip install -r requirements.txt
-DATABASE_URL="<الرابط العام من Railway: DATABASE_PUBLIC_URL>" python migrate_sqlite_to_postgres.py bot_database.db
-```
+**مهم:** بدون Volume ستعمل الخدمة، لكن Railway قد يحذف `bot_database.db` وملفات
+الجلسة عند إعادة البناء أو إعادة النشر. لذلك الـ Volume ضروري للحفاظ على البيانات.
 
 **تشغيل مباشر على سيرفر:**
 ```bash
-cp env.example .env      # املأ API_ID و API_HASH و BOT_TOKEN و DATABASE_URL
+cp env.example .env      # املأ API_ID و API_HASH و BOT_TOKEN
 pip install -r requirements.txt
 python main.py
 ```

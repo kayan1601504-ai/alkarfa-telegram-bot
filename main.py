@@ -76,7 +76,7 @@ async def _startup() -> None:
             "API_ID, API_HASH and BOT_TOKEN must be set (env vars or .env file)."
         )
     await init_db()
-    logger.info("Database initialised (PostgreSQL).")
+    logger.info("Local SQLite database initialised at %s.", config.DATABASE_PATH)
     await session_sync.restore()  # bring back the Telegram session before the client starts
     if not config.OWNER_IDS:
         logger.warning("OWNER_IDS is empty: the admin panel is disabled for everybody.")

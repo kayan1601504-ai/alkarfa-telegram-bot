@@ -12,6 +12,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-# All state lives in PostgreSQL (DATABASE_URL), including the Telegram session
-# and saved images, so no volume is needed.
+# The local SQLite database and Telegram session live under DATA_DIR.
+# On Railway, mount a Volume and set DATA_DIR to its mount path for persistence.
 CMD ["python", "main.py"]

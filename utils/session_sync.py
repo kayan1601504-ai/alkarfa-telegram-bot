@@ -1,11 +1,12 @@
 """
 utils/session_sync.py
 ======================
-Keeps the Telegram session file (`<SESSION_NAME>.session`) in PostgreSQL.
+Keeps a backup of the Telegram session file (`<SESSION_NAME>.session`)
+inside the local SQLite database.
 
 Why: the session holds the bot's login *and* the cache of users/chats it has
-met. On Railway without a Volume the file disappears on every redeploy, and
-the bot would then be unable to message people it hasn't heard from since.
+met. On Railway, a Volume is recommended because the SQLite file and local
+files disappear on every redeploy without persistent storage.
 The file is restored before the client starts, then backed up every few
 minutes and once more on shutdown.
 """

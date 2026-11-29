@@ -1,19 +1,16 @@
 """
 database/db.py
 ===============
-Async data-access layer on top of PostgreSQL (asyncpg).
+Async data-access layer on top of a local SQLite database.
 
 Design notes
 ------------
-* One connection pool for the whole bot; PostgreSQL handles concurrent
-  writers itself, so no application-level write lock is needed.
-* Connection string comes from the DATABASE_URL environment variable
-  (Railway PostgreSQL plugin sets it automatically).
+* One SQLite connection for the whole bot, serialised by an asyncio lock.
+* The database file lives at `DATABASE_PATH` (or inside `DATA_DIR`).
 * Tables are created with CREATE TABLE IF NOT EXISTS and new columns are
   added with ADD COLUMN IF NOT EXISTS, so the schema upgrades in place.
 * Small files the bot keeps on disk (thumbnails, covers, watermark logos)
-  are mirrored into the `stored_files` table and restored at start-up, so
-  they survive redeploys even without a Railway Volume.
+  are mirrored into the local database and restored at start-up.
 """
 
 import asyncio
@@ -21,17 +18,88 @@ import glob
 import logging
 import os
 import random
+import re
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-import asyncpg
-
-from config import DATABASE_URL, TIMEZONE
+from config import DATABASE_PATH, TIMEZONE
 
 logger = logging.getLogger(__name__)
 
-_pool: Optional[asyncpg.Pool] = None
+_pool: Optional["_SQLiteDB"] = None
+
+
+class _SQLiteAcquire:
+    def __init__(self, db: "_SQLiteDB"):
+        self.db = db
+
+    async def __aenter__(self) -> "_SQLiteDB":
+        return self.db
+
+    async def __aexit__(self, *_args) -> None:
+        return None
+
+
+class _SQLiteDB:
+    """Small async facade around sqlite3, keeping existing db call sites intact."""
+
+    _placeholder = re.compile(r"\$(\d+)")
+
+    def __init__(self, path: str):
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._lock = asyncio.Lock()
+
+    @classmethod
+    def _sql(cls, sql: str, params: tuple) -> tuple[str, tuple]:
+        # The rest of this module uses numbered $1/$2 placeholders. Translate
+        # them while retaining repeated placeholders and their correct values.
+        values = tuple(params)
+        order = []
+
+        def replace(match):
+            index = int(match.group(1)) - 1
+            order.append(index)
+            return "?"
+
+        converted = cls._placeholder.sub(replace, sql)
+        return converted, tuple(values[i] for i in order)
+
+    async def execute(self, sql: str, *params):
+        async with self._lock:
+            def work():
+                query, values = self._sql(sql, params)
+                cur = self._conn.execute(query, values)
+                self._conn.commit()
+                return cur.rowcount
+            return await asyncio.to_thread(work)
+
+    async def fetch(self, sql: str, *params):
+        async with self._lock:
+            def work():
+                query, values = self._sql(sql, params)
+                return self._conn.execute(query, values).fetchall()
+            return await asyncio.to_thread(work)
+
+    async def fetchrow(self, sql: str, *params):
+        rows = await self.fetch(sql, *params)
+        return rows[0] if rows else None
+
+    async def fetchval(self, sql: str, *params):
+        row = await self.fetchrow(sql, *params)
+        return row[0] if row is not None else None
+
+    def acquire(self) -> _SQLiteAcquire:
+        return _SQLiteAcquire(self)
+
+    async def close(self) -> None:
+        async with self._lock:
+            await asyncio.to_thread(self._conn.close)
 
 # In-memory caches (loaded by init_db) so the guard handler that runs on
 # every update never has to touch the database to check ban / maintenance.
@@ -45,7 +113,7 @@ _threads: dict = {}
 _settings: dict = {}
 
 
-def pool() -> asyncpg.Pool:
+def pool() -> _SQLiteDB:
     if _pool is None:
         raise RuntimeError("Database is not initialised: call init_db() first.")
     return _pool
@@ -93,33 +161,33 @@ _CHANNEL_COLUMNS = (
 _SCHEMA = (
     """
     CREATE TABLE IF NOT EXISTS users (
-        user_id             BIGINT PRIMARY KEY,
+        user_id             INTEGER PRIMARY KEY,
         thumbnail_path      TEXT,
         custom_caption      TEXT,
         watermark_patterns  TEXT,
-        date_joined         BIGINT NOT NULL,
+        date_joined         INTEGER NOT NULL,
         cover_path          TEXT,
         cover_enabled       BOOLEAN NOT NULL DEFAULT TRUE,
         cover_mode          TEXT NOT NULL DEFAULT 'insert',
         custom_link         TEXT,
         username            TEXT,
         first_name          TEXT,
-        last_seen           BIGINT,
-        files_count         BIGINT NOT NULL DEFAULT 0,
+        last_seen           INTEGER,
+        files_count         INTEGER NOT NULL DEFAULT 0,
         is_banned           BOOLEAN NOT NULL DEFAULT FALSE,
-        banned_until        BIGINT,
-        muted_until         BIGINT,
+        banned_until        INTEGER,
+        muted_until         INTEGER,
         restrict_flags      TEXT,
         daily_limit         INTEGER NOT NULL DEFAULT 0
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS channels (
-        channel_id                  BIGINT PRIMARY KEY,
+        channel_id                  INTEGER PRIMARY KEY,
         default_thumbnail_path      TEXT,
         channel_caption_template    TEXT,
         channel_watermark_patterns  TEXT,
-        bound_by                    BIGINT,
+        bound_by                    INTEGER,
         is_active                   BOOLEAN NOT NULL DEFAULT TRUE,
         channel_cover_path          TEXT
     )
@@ -132,7 +200,7 @@ _SCHEMA = (
     """,
     """
     CREATE TABLE IF NOT EXISTS video_settings (
-        user_id         BIGINT PRIMARY KEY,
+        user_id         INTEGER PRIMARY KEY,
         wm_enabled      BOOLEAN NOT NULL DEFAULT FALSE,
         wm_mode         TEXT NOT NULL DEFAULT 'text',
         wm_text         TEXT,
@@ -146,9 +214,9 @@ _SCHEMA = (
     """,
     """
     CREATE TABLE IF NOT EXISTS activity_log (
-        id       BIGSERIAL PRIMARY KEY,
-        user_id  BIGINT NOT NULL,
-        ts       BIGINT NOT NULL,
+        id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id  INTEGER NOT NULL,
+        ts       INTEGER NOT NULL,
         kind     TEXT NOT NULL,
         detail   TEXT
     )
@@ -156,13 +224,13 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_activity_user ON activity_log (user_id, id)",
     """
     CREATE TABLE IF NOT EXISTS files_log (
-        id          BIGSERIAL PRIMARY KEY,
-        user_id     BIGINT NOT NULL,
-        ts          BIGINT NOT NULL,
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id     INTEGER NOT NULL,
+        ts          INTEGER NOT NULL,
         orig_name   TEXT,
         new_name    TEXT,
         media_type  TEXT,
-        size        BIGINT,
+        size        INTEGER,
         file_id     TEXT,
         notes       TEXT
     )
@@ -170,17 +238,17 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_files_user ON files_log (user_id, id)",
     """
     CREATE TABLE IF NOT EXISTS chat_threads (
-        user_id   BIGINT PRIMARY KEY,
-        owner_id  BIGINT NOT NULL,
+        user_id   INTEGER PRIMARY KEY,
+        owner_id  INTEGER NOT NULL,
         active    BOOLEAN NOT NULL DEFAULT TRUE,
-        last_ts   BIGINT NOT NULL
+        last_ts   INTEGER NOT NULL
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS stored_files (
         path        TEXT PRIMARY KEY,
-        data        BYTEA NOT NULL,
-        updated_at  BIGINT NOT NULL
+        data        BLOB NOT NULL,
+        updated_at  INTEGER NOT NULL
     )
     """,
 )
@@ -189,15 +257,15 @@ _SCHEMA = (
 _MIGRATIONS = (
     ("users", "username", "TEXT"),
     ("users", "first_name", "TEXT"),
-    ("users", "last_seen", "BIGINT"),
-    ("users", "files_count", "BIGINT NOT NULL DEFAULT 0"),
+    ("users", "last_seen", "INTEGER"),
+    ("users", "files_count", "INTEGER NOT NULL DEFAULT 0"),
     ("users", "is_banned", "BOOLEAN NOT NULL DEFAULT FALSE"),
     ("users", "watermark_patterns", "TEXT"),
     ("users", "cover_path", "TEXT"),
     ("users", "cover_enabled", "BOOLEAN NOT NULL DEFAULT TRUE"),
     ("users", "cover_mode", "TEXT NOT NULL DEFAULT 'insert'"),
-    ("users", "banned_until", "BIGINT"),
-    ("users", "muted_until", "BIGINT"),
+    ("users", "banned_until", "INTEGER"),
+    ("users", "muted_until", "INTEGER"),
     ("users", "restrict_flags", "TEXT"),
     ("users", "daily_limit", "INTEGER NOT NULL DEFAULT 0"),
     ("users", "custom_link", "TEXT"),
@@ -216,39 +284,18 @@ _CHANNEL_FIELDS = {
 
 
 async def init_db() -> None:
-    """Connect, create tables if needed, restore saved files, warm caches."""
+    """Open the local SQLite file, create/upgrade tables, and warm caches."""
     global _pool
-    if not DATABASE_URL:
-        raise RuntimeError(
-            "DATABASE_URL is not set. Add a PostgreSQL database in Railway and "
-            "reference its DATABASE_URL variable from the bot service."
-        )
-    last_exc: Optional[Exception] = None
-    for attempt in range(1, 11):  # the database may still be starting on a fresh deploy
-        try:
-            _pool = await asyncpg.create_pool(
-                DATABASE_URL, min_size=1, max_size=10, command_timeout=60
-            )
-            break
-        except Exception as exc:  # noqa: BLE001
-            last_exc = exc
-            logger.warning("Database not reachable yet (attempt %s/10): %s", attempt, exc)
-            await asyncio.sleep(min(2 * attempt, 10))
-    else:
-        raise RuntimeError(f"Could not connect to PostgreSQL: {last_exc}")
+    _pool = _SQLiteDB(DATABASE_PATH)
+    for stmt in _SCHEMA:
+        await _pool.execute(stmt)
+    for table, column, col_type in _MIGRATIONS:
+        columns = await _pool.fetch(f"PRAGMA table_info({table})")
+        if column not in {row["name"] for row in columns}:
+            await _pool.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
 
+    # Warm the in-memory caches used by the guard on every update.
     async with _pool.acquire() as con:
-        async with con.transaction():
-            # serialise concurrent start-ups (e.g. two replicas during a deploy)
-            await con.execute("SELECT pg_advisory_xact_lock(727401)")
-            for stmt in _SCHEMA:
-                await con.execute(stmt)
-            for table, column, col_type in _MIGRATIONS:
-                await con.execute(
-                    f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {col_type}"
-                )
-
-        # Warm the in-memory caches used by the guard on every update.
         now = int(time.time())
         _banned.clear()
         for r in await con.fetch("SELECT user_id, banned_until FROM users WHERE is_banned"):
@@ -736,7 +783,7 @@ async def search_profiles(query: str, limit: int = 10) -> list:
     like = f"%{_like_escape(query.lstrip('@'))}%"
     rows = await pool().fetch(
         f"SELECT {_PROFILE_COLUMNS} FROM users "
-        "WHERE username ILIKE $1 OR first_name ILIKE $1 "
+        "WHERE username LIKE $1 COLLATE NOCASE OR first_name LIKE $1 COLLATE NOCASE "
         "ORDER BY COALESCE(last_seen, 0) DESC LIMIT $2",
         like, limit,
     )
