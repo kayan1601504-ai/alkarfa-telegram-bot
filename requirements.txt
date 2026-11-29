@@ -1,0 +1,11 @@
+kurigram>=2.2.26
+tgcrypto>=1.2.5
+asyncpg>=0.29.0
+Pillow>=10.0.0
+hachoir>=3.2.0
+python-dotenv>=1.0.0
+PyMuPDF>=1.24.3
+tzdata>=2024.1
+arabic-reshaper>=3.0.0
+python-bidi>=0.4.2
+uvloop>=0.19.0; sys_platform != "win32"
