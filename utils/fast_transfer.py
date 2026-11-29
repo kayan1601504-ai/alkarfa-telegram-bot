@@ -206,8 +206,13 @@ def patch_upload_workers(workers: Optional[int] = None) -> bool:
             logger.warning("Upload speed patch skipped: Kurigram's save_file changed shape")
             return False
         source = source.replace(needle, f"workers_count = {workers} if is_big else 1")
-        namespace: dict = {}
-        exec(compile(source, module.__file__, "exec"), module.__dict__, namespace)
+        # Kurigram keeps some annotations under TYPE_CHECKING, so compiling the
+        # extracted function as ordinary code can raise NameError (for example
+        # for PathType).  Preserve postponed annotations and use the module's
+        # globals, exactly as the original function does at runtime.
+        namespace: dict = dict(module.__dict__)
+        exec(compile("from __future__ import annotations\n" + source, module.__file__, "exec"),
+             namespace, namespace)
         patched = namespace["save_file"]
         cls.save_file = patched
         # Client.save_file is not SaveFile.save_file: pyrogram.sync wrapped the
