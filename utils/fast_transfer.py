@@ -199,6 +199,8 @@ def patch_upload_workers(workers: Optional[int] = None) -> bool:
         from pyrogram.methods.advanced import save_file as module
 
         cls = module.SaveFile
+        if getattr(cls, "_alkarfa_upload_patch_applied", False):
+            return True
         original = cls.save_file
         source = textwrap.dedent(inspect.getsource(original))
         needle = "workers_count = 4 if is_big else 1"
@@ -222,6 +224,7 @@ def patch_upload_workers(workers: Optional[int] = None) -> bool:
 
         Methods.save_file = patched
         sync.async_to_sync(Methods, "save_file")
+        cls._alkarfa_upload_patch_applied = True
         logger.info("Upload speed patch applied (%s part workers).", workers)
         return True
     except Exception:
